@@ -4,6 +4,7 @@ import pytest
 from gestao_usuarios.config import carregar
 from gestao_usuarios.erros import RequestBarrada
 from gestao_usuarios.grc_request import (ConfigGrcRequest, GrcRequestPlaywright, RE_ZBR, conferir_formulario, conferir_grade,
+                                         mover_para_selected,
                                          dados_do_usuario_completos, erros_de_validacao, linha_do_resultado,
                                          numero_da_request, validar_entrada)
 
@@ -104,3 +105,82 @@ def test_submit_e_impossivel_em_modo_de_teste_de_tela():
     g = GrcRequestPlaywright(None, C, exigir_dados_usuario=False)
     with pytest.raises(ValueError, match="Submit é impossível"):
         g.criar_usuario("L1234567", "ZBRCOORD", "x", submeter=True)
+
+
+class _Frame:
+    """Frame falso: a role só passa para 'Selected' na tentativa `passa_na` (0 = nunca)."""
+
+    def __init__(self, passa_na):
+        self.passa_na, self.setas = passa_na, 0
+
+    def evaluate(self, js, *args):
+        if "busy" in js.lower() or "BI" in js:          # wd.aguardar: nunca ocupado
+            return False
+        return self.setas >= self.passa_na > 0
+
+    def locator(self, _):
+        frame = self
+
+        class Seta:
+            last = property(lambda s: s)
+
+            def click(self):
+                frame.setas += 1
+        return Seta()
+
+
+class _Pagina:
+    def wait_for_timeout(self, _):
+        pass
+
+
+def test_role_que_nao_passa_para_selected_e_repetida():
+    cliques = []
+    frame = _Frame(passa_na=2)
+    mover_para_selected(_Pagina(), frame, lambda: cliques.append(1), "zbrcoord")
+    assert len(cliques) == 2 and frame.setas == 2
+
+
+def test_role_que_nunca_passa_para_selected_trava_antes_do_ok():
+    from gestao_usuarios.sap_gui import TelaInesperada
+    with pytest.raises(TelaInesperada, match="não passou para 'Selected'"):
+        mover_para_selected(_Pagina(), _Frame(passa_na=0), lambda: None, "ZBRCOORD")
+
+
+def _request_falsa(monkeypatch, tmp_path, falha_print_final=False):
+    """GrcRequestPlaywright sem GRC: o formulário 'abre', 'preenche' e 'submete' com stubs; só os prints são de verdade."""
+    from gestao_usuarios import grc_request
+
+    class Pagina:
+        def close(self, **_):
+            pass
+
+    def capturar(_pagina, destino):
+        if falha_print_final and "683595" in destino.name:
+            return None
+        return destino
+
+    monkeypatch.setattr(grc_request, "capturar_pagina", capturar)
+    g = GrcRequestPlaywright(None, C, tmp_path)
+    monkeypatch.setattr(g, "_abrir", lambda: (Pagina(), object()))
+    monkeypatch.setattr(g, "_preencher", lambda *a: {})
+    monkeypatch.setattr(g, "_submeter", lambda *a: "683595")
+    return g
+
+
+def test_request_criada_leva_so_o_print_de_depois_do_submit(monkeypatch, tmp_path):
+    g = _request_falsa(monkeypatch, tmp_path)
+    assert g.criar_usuario("L1234567", "ZBRCOORD", "x") == "683595"
+    assert [p.name for p in g.prints] == ["grc_request_L1234567_683595.png"]
+
+
+def test_ensaio_leva_o_print_do_formulario(monkeypatch, tmp_path):
+    g = _request_falsa(monkeypatch, tmp_path)
+    assert g.criar_usuario("L1234567", "ZBRCOORD", "x", submeter=False) is None
+    assert [p.name for p in g.prints] == ["grc_request_L1234567_formulario.png"]
+
+
+def test_se_o_print_final_falhar_fica_o_do_formulario(monkeypatch, tmp_path):
+    g = _request_falsa(monkeypatch, tmp_path, falha_print_final=True)
+    assert g.criar_usuario("L1234567", "ZBRCOORD", "x") == "683595"
+    assert [p.name for p in g.prints] == ["grc_request_L1234567_formulario.png"]

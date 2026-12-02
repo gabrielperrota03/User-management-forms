@@ -151,6 +151,32 @@ def _valor(campo) -> str:
                            "? e.value : e.innerText") or "").strip()
 
 
+# A linha só passa para 'Selected' se o GRC já registrou o clique na linha: com uma espera fixa curta a seta ficava apertada e a
+# role não ia (2/12/2026: J1196228, a grade saiu só com o sistema). Acha o texto exato do item abaixo/à direita do título 'Selected'.
+_JS_NO_SELECTED = """(nome) => {
+    const vis = e => e.getBoundingClientRect().height > 0;
+    const t = [...document.querySelectorAll('*')].find(e => e.children.length === 0 && vis(e) && (e.innerText || '').trim() === 'Selected');
+    if (!t) return null;
+    const r = t.getBoundingClientRect();
+    return [...document.querySelectorAll('td')].some(td => vis(td) && (td.innerText || '').trim().toUpperCase() === nome
+        && td.getBoundingClientRect().top >= r.top - 5 && td.getBoundingClientRect().left >= r.left - 5);
+}"""
+
+
+def mover_para_selected(pagina, frame, clicar_linha: Callable[[], None], nome: str, tentativas: int = 3) -> None:
+    """Seleciona a linha e clica na seta Add até o item aparecer em 'Selected' (o GRC às vezes ignora a seta se ela vem
+    antes do round-trip da seleção). Sem confirmação depois de `tentativas`, levanta: o OK sem item não adicionaria nada."""
+    nome = nome.upper()
+    for _ in range(tentativas):
+        clicar_linha()
+        wd.aguardar(pagina, frame, 1500)
+        frame.locator('[ct="B"][title="Add"]').last.click()               # seta: passa para 'Selected'
+        wd.aguardar(pagina, frame, 2000)
+        if frame.evaluate(_JS_NO_SELECTED, nome):
+            return
+    raise TelaInesperada(f"{nome} não passou para 'Selected' depois de {tentativas} tentativas")
+
+
 class GrcRequestPlaywright:
     """Porta GrcRequest. `contexto` = contexto do Chromium dedicado (o mesmo da simulação)."""
 
@@ -223,11 +249,8 @@ class GrcRequestPlaywright:
         wd.clicar_botao(pagina, frame, "Search", 3000)
         t = wd.ler_tabela(pagina, frame, "Role Name")
         n = linha_do_resultado(t["linhas"], zbr, self.c.tipo_role)
-        frame.locator(f'#{t["id"]} tr[rr="{n}"] td').nth(3).click()      # coluna Description (0 = seletor da linha)
-        pagina.wait_for_timeout(800)
-        frame.locator('[ct="B"][title="Add"]').last.click()               # seta: passa para 'Selected'
-        wd.aguardar(pagina, frame, 2000)
-        wd.clicar_botao(pagina, frame, "OK", 3000)
+        mover_para_selected(pagina, frame, lambda: frame.locator(f'#{t["id"]} tr[rr="{n}"] td').nth(3).click(), zbr)
+        wd.clicar_botao(pagina, frame, "OK", 3000)                       # coluna Description (0 = seletor da linha)
 
     def _adicionar_sistema(self, pagina, frame) -> None:
         """Add › System › 'Select Systems': filtra pelo connector, escolhe a única linha exata, seta Add, OK."""
@@ -246,16 +269,18 @@ class GrcRequestPlaywright:
             raise TelaInesperada("o diálogo 'Select Systems' não abriu")
         wd.digitar(pagina, frame, campo, sistema)
         wd.clicar_botao(pagina, frame, "Go", 3000)
-        achadas = frame.evaluate(
-            """(alvo) => { const r = [...document.querySelectorAll('tr[rr]')].filter(r => r.getBoundingClientRect().height > 0
+        marcar = """(alvo) => { const r = [...document.querySelectorAll('tr[rr]')].filter(r => r.getBoundingClientRect().height > 0
                 && [...r.querySelectorAll('td')].some(td => (td.innerText || '').trim().toUpperCase() === alvo));
-                r.forEach((x, i) => x.setAttribute('data-sistema', String(i))); return r.length; }""", sistema.upper())
+                r.forEach((x, i) => x.setAttribute('data-sistema', String(i))); return r.length; }"""
+        achadas = frame.evaluate(marcar, sistema.upper())
         if achadas != 1:
             raise RequestBarrada(f"o sistema {sistema} não foi achado exatamente uma vez no GRC (achadas {achadas})")
-        frame.locator('tr[data-sistema="0"] td').nth(2).click()
-        pagina.wait_for_timeout(800)
-        frame.locator('[ct="B"][title="Add"]').last.click()               # seta: passa para 'Selected'
-        wd.aguardar(pagina, frame, 2000)
+
+        def clicar_linha() -> None:
+            frame.evaluate(marcar, sistema.upper())                         # a linha é recriada a cada round-trip: remarca
+            frame.locator('tr[data-sistema="0"] td').nth(2).click()
+
+        mover_para_selected(pagina, frame, clicar_linha, sistema)
         wd.clicar_botao(pagina, frame, "OK", 3000)
 
     def _preencher(self, pagina, frame, igg: str, zbr: str, descricao: str) -> dict:
@@ -332,7 +357,12 @@ class GrcRequestPlaywright:
                 return None
             numero = self._submeter(pagina, frame)
             log.info("request %s criada: usuário %s, ZBR %s, sistema %s", numero, igg, zbr, self.c.sistema)
+            antes = list(self.prints)
             self._print(pagina, f"grc_request_{igg}_{numero}.png")
+            if len(self.prints) > len(antes):
+                # O relatório leva UM print (analista, 2/12/2026): com a request criada vale o de depois do Submit (mostra o número e
+                # a grade). O do formulário antes do Submit fica só no disco (logs/trabalho); se o de depois falhar, ele continua.
+                self.prints = self.prints[len(antes):]
             return numero
         finally:
             try:
